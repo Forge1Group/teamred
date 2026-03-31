@@ -1,0 +1,6 @@
+{
+  "apiKey": "your-teamred-api-key",
+  "threshold": 30,
+  "format": "terminal",
+  "ignore": ["node_modules", "dist", ".git", "*.test.ts", "*.spec.ts"]
+}

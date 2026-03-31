@@ -1,0 +1,37 @@
+{
+  "name": "teamred",
+  "version": "0.1.0",
+  "description": "Adversarial code review. We don't scan for vulnerabilities. We exploit them, so others can't.",
+  "bin": {
+    "teamred": "./dist/cli.js"
+  },
+  "files": [
+    "dist/",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "prepublishOnly": "npm run build"
+  },
+  "keywords": [
+    "security",
+    "code-review",
+    "owasp",
+    "red-team",
+    "sast",
+    "vulnerability-scanner"
+  ],
+  "author": "Forge1 Group of Companies",
+  "license": "AGPL-3.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/forge1group/teamred"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "devDependencies": {
+    "@types/node": "^25.5.0",
+    "typescript": "^5.0.0"
+  }
+}

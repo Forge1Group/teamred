@@ -1,0 +1,26 @@
+name: TeamRed Security Review
+
+on:
+  pull_request:
+    branches: [main, develop]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  security-review:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: TeamRed Scan
+        uses: forge1group/teamred-action@v1
+        with:
+          api-key: ${{ secrets.TEAMRED_API_KEY }}
+          threshold: 30
+          scan-mode: changed

@@ -1,0 +1,187 @@
+name: 'TeamRed Security Review'
+description: 'Run 9 AI agents against your code. Adversarial code review on every PR.'
+branding:
+  icon: 'shield'
+  color: 'red'
+
+inputs:
+  api-key:
+    description: 'TeamRed API key'
+    required: true
+  threshold:
+    description: 'Risk score threshold (0-100). Scores above this fail the check.'
+    required: false
+    default: '30'
+  scan-mode:
+    description: 'Which files to scan: "changed" (only PR diff) or "all" (full repo)'
+    required: false
+    default: 'changed'
+  file-extensions:
+    description: 'Comma-separated list of file extensions to scan'
+    required: false
+    default: 'ts,tsx,js,jsx,py,go,rs,java,rb,php,c,cpp,cs'
+  format:
+    description: 'Output format: terminal, json, or markdown'
+    required: false
+    default: 'terminal'
+
+outputs:
+  risk-score:
+    description: 'Overall risk score (0-100)'
+  verdict:
+    description: 'PASS, FAIL, or CRITICAL'
+  findings-count:
+    description: 'Total number of findings'
+  report:
+    description: 'Full report in requested format'
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '20'
+
+    - name: Get changed files
+      id: files
+      if: inputs.scan-mode == 'changed'
+      shell: bash
+      run: |
+        if [ "${{ github.event_name }}" = "pull_request" ]; then
+          FILES=$(gh pr diff ${{ github.event.pull_request.number }} --name-only | grep -E '\.('\"$(echo '${{ inputs.file-extensions }}' | tr ',' '|')\"')$' || true)
+        else
+          FILES=$(git diff --name-only HEAD~1 | grep -E '\.('\"$(echo '${{ inputs.file-extensions }}' | tr ',' '|')\"')$' || true)
+        fi
+        echo "files<<EOF" >> $GITHUB_OUTPUT
+        echo "$FILES" >> $GITHUB_OUTPUT
+        echo "EOF" >> $GITHUB_OUTPUT
+        echo "count=$(echo "$FILES" | grep -c . || echo 0)" >> $GITHUB_OUTPUT
+      env:
+        GH_TOKEN: ${{ github.token }}
+
+    - name: Get all code files
+      id: all-files
+      if: inputs.scan-mode == 'all'
+      shell: bash
+      run: |
+        FILES=$(find . -type f | grep -E '\.('\"$(echo '${{ inputs.file-extensions }}' | tr ',' '|')\"')$' | grep -v node_modules | grep -v dist | grep -v .git || true)
+        echo "files<<EOF" >> $GITHUB_OUTPUT
+        echo "$FILES" >> $GITHUB_OUTPUT
+        echo "EOF" >> $GITHUB_OUTPUT
+        echo "count=$(echo "$FILES" | grep -c . || echo 0)" >> $GITHUB_OUTPUT
+
+    - name: Run TeamRed scan
+      id: scan
+      shell: bash
+      run: |
+        API_URL="https://vqffjxmenskjjhjmbspa.supabase.co/functions/v1"
+        API_KEY="${{ inputs.api-key }}"
+        THRESHOLD="${{ inputs.threshold }}"
+        FORMAT="${{ inputs.format }}"
+
+        if [ "${{ inputs.scan-mode }}" = "changed" ]; then
+          FILES="${{ steps.files.outputs.files }}"
+          COUNT="${{ steps.files.outputs.count }}"
+        else
+          FILES="${{ steps.all-files.outputs.files }}"
+          COUNT="${{ steps.all-files.outputs.count }}"
+        fi
+
+        if [ "$COUNT" = "0" ] || [ -z "$FILES" ]; then
+          echo "No matching files to scan."
+          echo "risk-score=0" >> $GITHUB_OUTPUT
+          echo "verdict=PASS" >> $GITHUB_OUTPUT
+          echo "findings-count=0" >> $GITHUB_OUTPUT
+          exit 0
+        fi
+
+        echo "Scanning $COUNT file(s) with TeamRed..."
+        echo ""
+
+        MAX_SCORE=0
+        TOTAL_FINDINGS=0
+        FULL_REPORT=""
+
+        while IFS= read -r FILE; do
+          [ -z "$FILE" ] && continue
+          [ ! -f "$FILE" ] && continue
+
+          echo "── Scanning: $FILE ──"
+
+          CODE=$(cat "$FILE")
+          FILENAME=$(basename "$FILE")
+
+          # Start debate
+          RESPONSE=$(curl -sf -X POST "$API_URL/debate-start" \
+            -H "Content-Type: application/json" \
+            -H "Authorization: Bearer $API_KEY" \
+            -H "apikey: $API_KEY" \
+            -d "$(jq -n --arg code "$CODE" --arg fn "$FILENAME" '{code: $code, filename: $fn}')")
+
+          DEBATE_ID=$(echo "$RESPONSE" | jq -r '.debateId // empty')
+
+          if [ -z "$DEBATE_ID" ]; then
+            echo "  Failed to start debate for $FILE"
+            continue
+          fi
+
+          # Poll for result
+          for i in $(seq 1 200); do
+            STATUS=$(curl -sf "$API_URL/debate-status?id=$DEBATE_ID" \
+              -H "Authorization: Bearer $API_KEY" \
+              -H "apikey: $API_KEY")
+
+            STATE=$(echo "$STATUS" | jq -r '.status')
+
+            if [ "$STATE" = "complete" ]; then
+              SCORE=$(echo "$STATUS" | jq -r '.riskScore // 0')
+              VERDICT=$(echo "$STATUS" | jq -r '.verdict // "UNKNOWN"')
+              echo "  Score: $SCORE/100 | Verdict: $VERDICT"
+
+              if [ "$SCORE" -gt "$MAX_SCORE" ]; then
+                MAX_SCORE=$SCORE
+              fi
+              break
+            elif [ "$STATE" = "error" ]; then
+              echo "  Debate failed: $(echo "$STATUS" | jq -r '.error // "unknown"')"
+              break
+            fi
+
+            sleep 3
+          done
+
+          echo ""
+        done <<< "$FILES"
+
+        FINAL_VERDICT="PASS"
+        if [ "$MAX_SCORE" -gt 70 ]; then
+          FINAL_VERDICT="CRITICAL"
+        elif [ "$MAX_SCORE" -gt "$THRESHOLD" ]; then
+          FINAL_VERDICT="FAIL"
+        fi
+
+        echo "risk-score=$MAX_SCORE" >> $GITHUB_OUTPUT
+        echo "verdict=$FINAL_VERDICT" >> $GITHUB_OUTPUT
+
+        if [ "$MAX_SCORE" -gt "$THRESHOLD" ]; then
+          echo ""
+          echo "TEAMRED: BLOCKED — Risk score $MAX_SCORE exceeds threshold $THRESHOLD"
+          exit 1
+        fi
+
+    - name: Post PR comment
+      if: github.event_name == 'pull_request' && always()
+      uses: actions/github-script@v7
+      with:
+        script: |
+          const score = '${{ steps.scan.outputs.risk-score }}';
+          const verdict = '${{ steps.scan.outputs.verdict }}';
+          const icon = verdict === 'PASS' ? '\u2705' : verdict === 'CRITICAL' ? '\ud83d\udea8' : '\u26a0\ufe0f';
+
+          await github.rest.issues.createComment({
+            owner: context.repo.owner,
+            repo: context.repo.repo,
+            issue_number: context.issue.number,
+            body: `## ${icon} TeamRed Security Review\n\n**Risk Score:** ${score}/100\n**Verdict:** ${verdict}\n\n---\n*[TeamRed](https://teamred.me) \u2014 We don't scan for vulnerabilities. We exploit them, so others can't.*`
+          });
